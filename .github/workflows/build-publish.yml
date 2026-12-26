@@ -1,0 +1,182 @@
+name: Build and Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the latest dev commit is already published
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 * * * *' # Check hourly for new commits on upstream dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-publish
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: Open-Resin-Alliance/DragonFruit
+
+jobs:
+  check:
+    name: Check for new dev commit
+    runs-on: ubuntu-latest
+    outputs:
+      build_needed: ${{ steps.check.outputs.build_needed }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: check
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          sha=$(git ls-remote "https://github.com/$UPSTREAM.git" refs/heads/dev | cut -f1)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read upstream dev"; exit 1; }
+          if [ "$sha" != "$(cat .version)" ] || [ "$FORCE" = "true" ]; then needed=true; else needed=false; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "build_needed=$needed" >> "$GITHUB_OUTPUT"
+          echo "upstream dev: $sha, build needed: $needed"
+
+  build:
+    name: Build and test (macOS Intel)
+    needs: check
+    if: needs.check.outputs.build_needed == 'true'
+    # Native Intel runner: the thumbnailer sidecar and the C++ dependencies
+    # follow the host architecture, so nothing has to be cross-compiled.
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      asset: ${{ steps.meta.outputs.asset }}
+    steps:
+      - name: Check out upstream
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Read build metadata
+        id: meta
+        run: |
+          version=$(node -p "require('./package.json').version")
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          {
+            echo "version=$version"
+            echo "channel=$channel"
+            echo "asset=DragonFruit-dev-${version}-$(git rev-parse --short=8 HEAD)-macos-intel.dmg"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.meta.outputs.channel }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            ./src-tauri -> target
+            ./rust/dragonfruit-voxl-thumbnail -> target
+
+      - run: npm ci
+
+      - name: Generate plugin registry
+        run: node scripts/generate-plugin-registry.mjs
+
+      # Ad-hoc signature and no updater archive: upstream's Apple and updater
+      # keys are not available here.
+      - name: Build app and DMG
+        run: >-
+          node scripts/tauri-build.mjs --bundles app,dmg
+          --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+
+      - name: Test the DMG
+        env:
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp src-tauri/target/release/bundle/dmg/*.dmg "out/$ASSET"
+          mnt="$RUNNER_TEMP/dmg"
+          hdiutil attach "out/$ASSET" -nobrowse -readonly -mountpoint "$mnt"
+          ditto "$mnt"/*.app "$RUNNER_TEMP/DragonFruit.app"
+          hdiutil detach "$mnt"
+          app="$RUNNER_TEMP/DragonFruit.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          for bin in "$app"/Contents/MacOS/*; do
+            echo "$bin: $(lipo -archs "$bin")"
+            lipo "$bin" -verify_arch x86_64
+          done
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          "$app/Contents/MacOS/$exe" > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 20
+          if ! kill -0 "$pid" 2>/dev/null; then
+            cat "$RUNNER_TEMP/app.log"
+            echo "::error::the app exited within 20 s of launch"
+            exit 1
+          fi
+          kill "$pid"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dmg
+          path: out/*.dmg
+          if-no-files-found: error
+
+  # Separate from the build so upstream code never runs with a write token.
+  publish:
+    name: Publish
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ needs.check.outputs.sha }}
+      VERSION: ${{ needs.build.outputs.version }}
+      ASSET: ${{ needs.build.outputs.asset }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dmg
+          path: ${{ runner.temp }}/dmg
+
+      - name: Replace the dev-latest release
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          Unofficial macOS Intel build of [$UPSTREAM](https://github.com/$UPSTREAM) \`dev\`.
+
+          - Version: $VERSION
+          - Source: https://github.com/$UPSTREAM/tree/$SHA
+
+          The app is not notarized. After copying it to Applications, run:
+
+              xattr -dr com.apple.quarantine /Applications/DragonFruit.app
+          NOTES
+          if gh release view dev-latest >/dev/null 2>&1; then
+            gh release delete dev-latest --cleanup-tag --yes
+          fi
+          gh release create dev-latest "$RUNNER_TEMP/dmg/$ASSET" --prerelease \
+            --target "$GITHUB_SHA" --title "DragonFruit dev ${SHA:0:8}" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+
+      - name: Record the published commit
+        run: |
+          echo "$SHA" > .version
+          git diff --quiet && exit 0
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git commit -am "Publish DragonFruit dev ${SHA:0:8}"
+          git push
